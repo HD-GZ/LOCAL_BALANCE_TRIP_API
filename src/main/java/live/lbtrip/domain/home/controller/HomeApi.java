@@ -95,7 +95,8 @@ public interface HomeApi {
 
     @Operation(
         summary = "진행중 인센티브(지역 탭별)",
-        description = "비로그인: 인기 지역, 로그인: 내 추천 지역의 현재 진행중 인센티브를 지역 탭별로 조회합니다."
+        description = "비로그인은 진행 중인 지역 한정 혜택이 있는 지역부터 최대 6곳을 조회합니다. "
+            + "남은 자리는 인기 지역으로 채웁니다. 로그인은 내 추천 지역의 진행 중인 혜택을 조회합니다."
     )
     @ApiSuccessResponse(description = "진행중 인센티브 조회 성공")
     @ApiErrorCodeResponses({

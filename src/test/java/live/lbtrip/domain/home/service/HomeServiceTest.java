@@ -18,9 +18,13 @@ import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import live.lbtrip.domain.home.dto.response.HeroResponse;
 import live.lbtrip.domain.home.dto.response.HomeFeedResponse;
@@ -47,6 +51,7 @@ import live.lbtrip.domain.recommendation.repository.RecommendedRegionRepository;
 import live.lbtrip.domain.recommendation.repository.dto.PopularRegion;
 import live.lbtrip.domain.recommendation.service.RecommendationService;
 import live.lbtrip.domain.region.model.RegionCandidate;
+import live.lbtrip.domain.region.repository.RegionCandidateRepository;
 import live.lbtrip.domain.savedcourse.course.dto.response.SavedCourseListResponse;
 import live.lbtrip.domain.savedcourse.course.service.SavedCourseService;
 import live.lbtrip.domain.savedcourse.model.enums.SavedCourseStatus;
@@ -72,6 +77,7 @@ class HomeServiceTest {
     @Mock private SavedCourseService savedCourseService;
     @Mock private RecommendationService recommendationService;
     @Mock private IncentiveFinder incentiveFinder;
+    @Mock private RegionCandidateRepository regionCandidateRepository;
     @Mock private MessageResolver messageResolver;
     @InjectMocks private HomeService homeService;
 
@@ -271,11 +277,8 @@ class HomeServiceTest {
             Locale.KOREAN, org.springframework.data.domain.PageRequest.of(0, HomeService.POPULAR_REGION_SIZE)))
             .thenReturn(List.of(popular));
 
-        RecommendedRegion region = org.mockito.Mockito.mock(RecommendedRegion.class);
-        when(region.getRegionName()).thenReturn("전라남도 담양군");
-        when(region.getRegionCandidate()).thenReturn(RegionCandidateFixture.candidateWithId());
-        when(recommendedRegionRepository.findFirstByRegionCandidateIdAndLocale(RegionCandidateFixture.CANDIDATE_ID, Locale.KOREAN))
-            .thenReturn(java.util.Optional.of(region));
+        when(regionCandidateRepository.findById(RegionCandidateFixture.CANDIDATE_ID))
+            .thenReturn(Optional.of(RegionCandidateFixture.candidateWithId()));
 
         LocalizedIncentive incentive = LocalizedIncentive.of(Incentive.create(
             "담양 로컬 여행 지원", "https://event.example.com/damyang", "설명",
@@ -289,6 +292,52 @@ class HomeServiceTest {
         assertThat(response.regions().get(0).regionName()).isEqualTo("전라남도 담양군");
         assertThat(response.regions().get(0).regionCandidateId()).isEqualTo(RegionCandidateFixture.CANDIDATE_ID);
         assertThat(response.regions().get(0).incentives()).hasSize(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ko", "en"})
+    void 비로그인_혜택은_추천_이력과_무관하게_지역_한정_혜택을_우선하고_빈자리를_인기순으로_채운다(String language) {
+        Locale locale = Locale.forLanguageTag(language);
+        when(messageResolver.currentLocale()).thenReturn(locale);
+        RegionCandidate hwacheon = region(76L, "화천군", "Hwacheon");
+        RegionCandidate gangjin = region(8L, "강진군", "Gangjin");
+        RegionCandidate jecheon = region(27L, "제천시", null);
+        RegionCandidate pyeongchang = region(73L, "평창군", "Pyeongchang");
+        RegionCandidate damyang = RegionCandidateFixture.candidateWithId();
+        RegionCandidate nextPopular = region(77L, "단양군", "Danyang");
+        RegionCandidate withoutActiveIncentive = region(99L, "고창군", "Gochang");
+        when(incentiveFinder.findRegionsWithActiveSingleRegionIncentives(any(), eq(HomeService.POPULAR_REGION_SIZE)))
+            .thenReturn(List.of(hwacheon, gangjin, jecheon, pyeongchang));
+
+        when(recommendedRegionRepository.findPopularRegions(locale, PageRequest.of(0, 6)))
+            .thenReturn(List.of(pyeongchang::getId, damyang::getId, hwacheon::getId, gangjin::getId,
+                jecheon::getId, withoutActiveIncentive::getId));
+        when(recommendedRegionRepository.findPopularRegions(locale, PageRequest.of(1, 6)))
+            .thenReturn(List.of(nextPopular::getId));
+        when(regionCandidateRepository.findById(damyang.getId())).thenReturn(Optional.of(damyang));
+        when(regionCandidateRepository.findById(nextPopular.getId())).thenReturn(Optional.of(nextPopular));
+        when(regionCandidateRepository.findById(withoutActiveIncentive.getId()))
+            .thenReturn(Optional.of(withoutActiveIncentive));
+        LocalizedIncentive incentive = new LocalizedIncentive("여행 혜택", "설명", "https://event.example.com", null);
+        for (RegionCandidate candidate : List.of(hwacheon, gangjin, jecheon, pyeongchang, damyang, nextPopular)) {
+            when(incentiveFinder.findActiveByRegion(eq(candidate.getId()), any())).thenReturn(List.of(incentive));
+        }
+        when(incentiveFinder.findActiveByRegion(eq(withoutActiveIncentive.getId()), any())).thenReturn(List.of());
+
+        HomeIncentiveResponse response = homeService.getIncentives(null);
+
+        assertThat(response.regions()).extracting(HomeIncentiveResponse.InnerRegionTab::regionCandidateId)
+            .containsExactly(76L, 8L, 27L, 73L, damyang.getId(), 77L);
+        assertThat(response.regions()).extracting(HomeIncentiveResponse.InnerRegionTab::regionName)
+            .startsWith(locale.equals(Locale.ENGLISH) ? "Hwacheon" : "화천군",
+                locale.equals(Locale.ENGLISH) ? "Gangjin" : "강진군", "제천시");
+    }
+
+    private RegionCandidate region(Long id, String name, String englishName) {
+        RegionCandidate candidate = RegionCandidate.create(name, "51", "000");
+        ReflectionTestUtils.setField(candidate, "id", id);
+        candidate.updateNameEn(englishName);
+        return candidate;
     }
 
     @Test

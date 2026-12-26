@@ -1,11 +1,13 @@
 package live.lbtrip.domain.home.service;
 
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
@@ -31,7 +33,10 @@ import live.lbtrip.domain.recommendation.model.entity.GeneratedCourse;
 import live.lbtrip.domain.recommendation.model.entity.RecommendedRegion;
 import live.lbtrip.domain.recommendation.repository.GeneratedCourseRepository;
 import live.lbtrip.domain.recommendation.repository.RecommendedRegionRepository;
+import live.lbtrip.domain.recommendation.repository.dto.PopularRegion;
 import live.lbtrip.domain.recommendation.service.RecommendationService;
+import live.lbtrip.domain.region.model.RegionCandidate;
+import live.lbtrip.domain.region.repository.RegionCandidateRepository;
 import live.lbtrip.domain.savedcourse.course.dto.response.SavedCourseListResponse;
 import live.lbtrip.domain.savedcourse.course.service.SavedCourseService;
 import live.lbtrip.domain.tourism.repository.TourPlaceRepository;
@@ -51,6 +56,7 @@ public class HomeService {
     public static final int POPULAR_REGION_SIZE = 6;
     private static final int SAVED_FEED_PAGE_SIZE = 20;
     private static final int SAVED_PER_RECOMMENDATION = 2;
+    private static final ZoneId INCENTIVE_ZONE = ZoneId.of("Asia/Seoul");
 
     private final ImageStorage imageStorage;
     private final PropensityFinder propensityFinder;
@@ -62,6 +68,7 @@ public class HomeService {
     private final SavedCourseService savedCourseService;
     private final RecommendationService recommendationService;
     private final IncentiveFinder incentiveFinder;
+    private final RegionCandidateRepository regionCandidateRepository;
     private final MessageResolver messageResolver;
 
     public HeroResponse getHero(Long userId) {
@@ -161,11 +168,10 @@ public class HomeService {
     }
 
     public HomeIncentiveResponse getIncentives(Long userId) {
-        LocalDate today = LocalDate.now();
         Locale locale = messageResolver.currentLocale();
         List<HomeIncentiveResponse.InnerRegionTab> tabs = (userId == null)
-            ? popularRegionTabs(today, locale)
-            : myRegionTabs(userId, today, locale);
+            ? guestRegionTabs(LocalDate.now(INCENTIVE_ZONE), locale)
+            : myRegionTabs(userId, LocalDate.now(), locale);
         return HomeIncentiveResponse.of(tabs);
     }
 
@@ -179,18 +185,39 @@ public class HomeService {
             .toList();
     }
 
-    private List<HomeIncentiveResponse.InnerRegionTab> popularRegionTabs(LocalDate today, Locale locale) {
-        return recommendedRegionRepository.findPopularRegions(locale, PageRequest.of(0, POPULAR_REGION_SIZE)).stream()
-            .map(popular -> recommendedRegionRepository
-                .findFirstByRegionCandidateIdAndLocale(popular.getRegionCandidateId(), locale)
-                .map(region -> HomeIncentiveResponse.tab(
-                    region.getRegionName(),
-                    region.getRegionCandidate().getId(),
-                    incentiveFinder.findActiveByRegion(region.getRegionCandidate().getId(), today),
-                    today))
-                .orElse(null))
-            .filter(Objects::nonNull)
-            .filter(tab -> !tab.incentives().isEmpty())
-            .toList();
+    private List<HomeIncentiveResponse.InnerRegionTab> guestRegionTabs(LocalDate today, Locale locale) {
+        List<HomeIncentiveResponse.InnerRegionTab> tabs = new ArrayList<>();
+        Set<Long> seenRegionIds = new HashSet<>();
+        for (RegionCandidate region : incentiveFinder.findRegionsWithActiveSingleRegionIncentives(today, POPULAR_REGION_SIZE)) {
+            seenRegionIds.add(region.getId());
+            tabs.add(regionTab(region, today, locale));
+        }
+
+        PageRequest page = PageRequest.of(0, POPULAR_REGION_SIZE);
+        while (tabs.size() < POPULAR_REGION_SIZE) {
+            List<PopularRegion> popularRegions = recommendedRegionRepository.findPopularRegions(locale, page);
+            for (PopularRegion popular : popularRegions) {
+                if (tabs.size() == POPULAR_REGION_SIZE) {
+                    break;
+                }
+                Long regionId = popular.getRegionCandidateId();
+                if (seenRegionIds.add(regionId)) {
+                    regionCandidateRepository.findById(regionId)
+                        .map(region -> regionTab(region, today, locale))
+                        .filter(tab -> !tab.incentives().isEmpty())
+                        .ifPresent(tabs::add);
+                }
+            }
+            if (popularRegions.size() < page.getPageSize()) {
+                break;
+            }
+            page = page.next();
+        }
+        return List.copyOf(tabs);
+    }
+
+    private HomeIncentiveResponse.InnerRegionTab regionTab(RegionCandidate region, LocalDate today, Locale locale) {
+        return HomeIncentiveResponse.tab(
+            region.nameFor(locale), region.getId(), incentiveFinder.findActiveByRegion(region.getId(), today), today);
     }
 }
